@@ -26,7 +26,7 @@ import { getAuth, onAuthStateChanged, signInWithEmailAndPassword,
          createUserWithEmailAndPassword, signInWithPopup, GoogleAuthProvider,
          signOut, updateProfile, sendPasswordResetEmail }   from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
 import { getFirestore, doc, getDoc, getDocs, setDoc, deleteDoc, onSnapshot, collection,
-         addDoc, updateDoc, serverTimestamp, query, orderBy, where }
+         addDoc, updateDoc, serverTimestamp, query, orderBy, where, writeBatch }
                                     from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js';
 
 const firebaseConfig = {
@@ -780,7 +780,13 @@ function subscribeToTournament(){
     if(!snap.exists()) return;
     const data=snap.data();
     if(data.cfg){ ST.cfg = data.cfg; updateRulesDyn(); if(ST.cfg.refereesEnabled && ST.cfg.teamRefereeingEnabled) ST.cfg.teamRefereeingEnabled = false; } // anciennes configs : jamais les deux à la fois
-    if(data.teams)           ST.teams           = data.teams;
+    if(data.teams){
+      // anciennes données : déplace une fois les contacts hors du document public
+      if(isAdmin() && !_contactsMigrated && !snap.metadata.hasPendingWrites && data.teams.some(t=>CONTACT_KEYS.some(f=>f in t))){
+        _contactsMigrated = true; saveTournament({ teams: data.teams });
+      }
+      ST.teams = data.teams.map(cleanTeam); applyContacts(); watchContacts();
+    }
     if(data.pools)           ST.pools           = data.pools;
     if(data.poolSchedule)    ST.poolSchedule    = data.poolSchedule;
     ST.poolTabSlot      = data.poolTabSlot || null;
@@ -819,6 +825,18 @@ function subscribeToTournament(){
   });
 }
 let unsubMessages = null, TV_MESSAGES = [];
+const CONTACT_KEYS = ['respNom','respTel','respEmail'];
+let CONTACTS = {}, unsubContacts = null, _contactsMigrated = false;
+// neutralise tout code HTML dans les textes saisis
+const cleanText = v => typeof v==='string' ? v.replace(/</g,'‹').replace(/>/g,'›').replace(/"/g,'”') : v;
+function cleanTeam(t){ const o={}; for(const k in t) o[k] = k==='id' ? t[k] : cleanText(t[k]); return o; }
+function applyContacts(){ if(!isAdmin()){ CONTACTS={}; return; } ST.teams.forEach(t=>Object.assign(t, cleanTeam(CONTACTS[t.id]||{}))); }
+function watchContacts(){
+  if(unsubContacts || !isAdmin()) return;
+  unsubContacts = onSnapshot(doc(db,'foottournoi32_contacts','list'), snap=>{
+    CONTACTS = (snap.data()||{}).byId || {}; applyContacts(); refreshCurrentPage();
+  }, e=>{ console.warn('contacts', e); unsubContacts = null; });
+}
 function subscribeToMessages(){
   if(unsubMessages){ unsubMessages(); unsubMessages=null; }
   unsubMessages = onSnapshot(collection(db,'foottournoi32_messages'), (snap)=>{
@@ -830,7 +848,20 @@ function subscribeToMessages(){
 async function saveTournament(partial){
   if(!isAdmin() && !isScorer()) return;
   try {
-    await setDoc(doc(db,'foottournoi32','current'), { ...partial, updatedAt: serverTimestamp() }, { merge:true });
+    const batch = writeBatch(db), out = { ...partial, updatedAt: serverTimestamp() };
+    if(partial.teams){
+      const byId = {};
+      out.teams = partial.teams.map(t=>{ const c={...t}, k={};
+        CONTACT_KEYS.forEach(f=>{ if(f in c){ k[f]=c[f]||''; delete c[f]; } });
+        if(Object.keys(k).length) byId[c.id]=k; return c; });
+      const ref = doc(db,'foottournoi32_contacts','list');
+      if(isAdmin()){
+        if(!partial.teams.length) batch.delete(ref);
+        else if(Object.keys(byId).length) batch.set(ref, { byId }, { merge:true });
+      }
+    }
+    batch.set(doc(db,'foottournoi32','current'), out, { merge:true });
+    await batch.commit();
     // Si liveOpen est dans la mise à jour, on le duplique dans foottournoi/status
     // (document toujours lisible publiquement) pour que les spectateurs reçoivent
     // la fermeture du live même quand current devient illisible pour eux.
@@ -852,6 +883,33 @@ async function saveTournament(partial){
   catch(e){ console.error('saveTournament', e); alert('Erreur de sauvegarde : '+e.message); }
 }
 function refreshCurrentPage(){
+  const id = (document.activeElement||{}).id || '';
+  renderCurrentPage();
+  if(/^s[co]_/.test(id)){ const e=document.getElementById(id); if(e && e!==document.activeElement){ e.onfocus=null; e.focus(); } }
+  checkMissing();
+}
+// Alerte organisateur / scoreur : résultats oubliés et perte de réseau
+function checkMissing(){
+  let box = document.getElementById('missingBox');
+  if(!box){ box=document.createElement('div'); box.id='missingBox';
+    box.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;z-index:900;padding:8px 12px;border-radius:8px;background:#b45309;color:#fff;font-size:13px;max-height:30vh;overflow:auto';
+    box.onclick=()=>{ box.dataset.off=box.dataset.sig; box.style.display='none'; };
+    document.body.appendChild(box); }
+  const msg=[];
+  if(isScorer() && ST.page!=='TV'){
+    if(!navigator.onLine) msg.push('📡 Hors ligne : ne rechargez pas la page, des scores pourraient être perdus.');
+    const list = tvAllMatchesFlat().filter(m=>m.type===(ST.phase==='pools'?'pool':'bracket'));
+    const last = Math.max(-1, ...list.filter(m=>m.done).map(m=>m.slot));
+    const miss = list.filter(m=>(!m.done && m.slot<last) || (m.type==='bracket' && m.done && !bracketMatchWinner(m.id)));
+    if(miss.length) msg.push('⚠️ Résultat manquant : '+miss.map(m=>`${m.time} T${m.court} (${tName(m.aId)} – ${tName(m.bId)})`).join(' ; '));
+  }
+  box.dataset.sig = msg.join('|');
+  box.innerHTML = msg.join('<br>')+' ✕';
+  box.style.display = msg.length && box.dataset.off!==box.dataset.sig ? 'block' : 'none';
+}
+window.addEventListener('online', checkMissing);
+window.addEventListener('offline', checkMissing);
+function renderCurrentPage(){
   if(ST.page===1) renderCfgForm();
   if(ST.page===2) renderTeamsPage();
   if(ST.page===3) renderPlanningPreview();
@@ -940,6 +998,8 @@ async function saveRoster(teamId, players, referees){
 // ══════════════════════════════════════════════════════════
 window.drawPools = function(){
   if(!isAdmin()) return;
+  if(ST.poolSchedule.length){ alert('Tirage bloqué : le calendrier existe déjà. Utilisez « Nouveau tournoi » pour repartir de zéro.'); return; }
+  if(ST.pools.A.length && !confirm('Refaire le tirage des poules ?')) return;
   const n = ST.cfg.n||32;
   const teams = ST.teams.slice(0,n);
   if(teams.length < 16){ alert('Il faut au moins 16 équipes pour former 8 poules.'); return; }
@@ -1513,7 +1573,7 @@ window.generateBracket = function(){
 window.resetAllResults = async function(){
   if(!isAdmin()) return;
   if(!confirm('Réinitialiser TOUS les scores (poules + phase finale) ? Cette action est irréversible.')) return;
-  ST.results = {};
+  ST.results = {}; Object.keys(DIRTY).forEach(k=>delete DIRTY[k]);
   await saveTournament({ results: {} });
   refreshCurrentPage();
 };
@@ -3582,6 +3642,8 @@ window.clearTeams = async function(){
 };
 window.autoFillTeams = async function(){
   if(!isAdmin()) return;
+  if(ST.poolSchedule.length){ alert('Remplissage de test bloqué : le tournoi est lancé.'); return; }
+  if(!confirm('Remplissage de TEST : remplacer les équipes par 32 équipes fictives ?')) return;
   const n = 32;
   const clubs = Array.from({length:32},(_,i)=>'Entreprise '+String(i+1).padStart(2,'0'));
   const prenoms = ['Jean','Marc','Pierre','Alain','Didier','Bruno','Pascal','Eric','Frédéric','Olivier','Stéphane','Laurent','Philippe','Christophe','Nicolas','David'];
@@ -4178,8 +4240,21 @@ function saveTVSettings(patch){
   return next;
 }
 
+let _wakeLock = null;
+async function keepAwake(){
+  try { if(navigator.wakeLock && (!_wakeLock || _wakeLock.released)) _wakeLock = await navigator.wakeLock.request('screen'); } catch(e){ console.warn('wakeLock', e); }
+}
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible' && ST.page==='TV') keepAwake(); });
+function showSoundButton(){
+  if(document.getElementById('tvSoundBtn') || (_AC && _AC.state==='running')) return;
+  const b=document.createElement('button'); b.id='tvSoundBtn'; b.textContent='🔊 Cliquer pour activer et tester le son';
+  b.style.cssText='position:fixed;right:16px;bottom:16px;z-index:999;padding:14px 20px;font-size:18px;border-radius:10px;border:0;background:#facc15;color:#111';
+  b.onclick=()=>{ _unlockAudio(); _playWarn30(); keepAwake(); b.remove(); };
+  document.body.appendChild(b);
+}
 function startTVCycle(){
   stopTVCycle();
+  keepAwake(); setTimeout(showSoundButton, 0);
   tvScreenIndex = 0;
   tvLastRenderedKey = null; // on force un "vrai changement d'écran" au tout premier rendu de cette session
   tvClockIv = setInterval(updateTVClock, 1000);
@@ -4191,6 +4266,8 @@ function startTVCycle(){
   // temps de lecture.
 }
 function stopTVCycle(){
+  if(_wakeLock){ _wakeLock.release().catch(()=>{}); _wakeLock=null; }
+  const sb=document.getElementById('tvSoundBtn'); if(sb) sb.remove();
   if(tvCycleIv){ clearTimeout(tvCycleIv); tvCycleIv=null; }
   if(tvClockIv){ clearInterval(tvClockIv); tvClockIv=null; }
   stopTVAutoScroll();
@@ -4515,7 +4592,10 @@ const TV_MAX_MATCHES = 12; // écran TV : nombre maximum de matchs « à venir �
 function tvCurrentSlot(list, preferred){
   const pend = list.filter(m=>!m.done);
   if(!pend.length) return null;
-  const minPend = Math.min(...pend.map(m=>m.slot));
+  // un score oublié ne bloque plus : on suit le créneau le plus avancé qui a des scores
+  const started = Math.max(-1, ...list.filter(m=>m.done).map(m=>m.slot));
+  const ahead = pend.filter(m=>m.slot>=started);
+  const minPend = Math.min(...(ahead.length?ahead:pend).map(m=>m.slot));
   if(typeof preferred==='number' && preferred>=minPend && pend.some(m=>m.slot===preferred)) return preferred;
   return minPend;
 }
@@ -4526,7 +4606,7 @@ function tvSplitLiveNext(list, preferred){
   const cur = tvCurrentSlot(list, preferred);
   if(cur===null) return { live:[], next:[], hidden:0 };
   const live = list.filter(m=>m.slot===cur);
-  const pend = list.filter(m=>!m.done && m.slot!==cur);
+  const pend = list.filter(m=>!m.done && m.slot>cur);
   const slots = [...new Set(pend.map(m=>m.slot))].sort((a,b)=>a-b);
   const next = [];
   for(const sl of slots){
@@ -4582,6 +4662,7 @@ function getTVScreens(){
 function tvIsBracketRoundDone(round){
   const matches = (ST.bracketSchedule||[]).filter(b=>b.round===round);
   if(!matches.length) return true; // tour inexistant → on considère qu'il n'y a rien à attendre, on passe au suivant
+  if((ST.bracketSchedule||[]).some(b=>b.round>round && getBracketResult(b.m).ga!=='')) return true;
   return matches.every(b=>{ const r=getBracketResult(b.m); return r.ga!==''&&r.gb!==''; });
 }
 // Applique le filtre du réglage "Affichage" (Résultats / Classement / Alterné)
@@ -4685,6 +4766,7 @@ function renderTVContent(){
 }
 
 // ── Carte de match (saisie score) ────────────────────────
+const DIRTY = {}; // saisies pas encore enregistrées, conservées si l'écran se redessine
 const _scoreDebounce = {}; // { 'type_matchId': timeoutId }
 function matchCardHTML(type, matchId, aId, bId, r, subtitle, court, time, needsShootout){
   const aName = aId?tName(aId):'<em>à déterminer</em>';
@@ -4713,9 +4795,9 @@ function matchCardHTML(type, matchId, aId, bId, r, subtitle, court, time, needsS
     shootoutHTML = `<div style="margin-top:6px;padding:6px 10px;background:var(--ylw-bg);border-radius:6px;font-size:11px">
       ⚽ <strong>Égalité — Tirs au but requis</strong> <span style="color:var(--muted)">(ne compte pas au classement, désigne juste le vainqueur)</span>
       ${canEdit?`<div style="display:flex;gap:6px;align-items:center;margin-top:4px">
-        <input type="number" min="0" max="20" value="${so.ga??''}" style="width:50px" id="so_a_${matchId}" title="Tirs au but équipe A" aria-label="Tirs au but équipe A" onfocus="this.select()" oninput="scheduleAutoSaveShootout('${type}',${matchId})">
+        <input type="number" min="0" max="20" value="${DIRTY[`so_a_${matchId}`]??so.ga??''}" style="width:50px" id="so_a_${matchId}" title="Tirs au but équipe A" aria-label="Tirs au but équipe A" onfocus="this.select()" oninput="scheduleAutoSaveShootout('${type}',${matchId})">
         <span>–</span>
-        <input type="number" min="0" max="20" value="${so.gb??''}" style="width:50px" id="so_b_${matchId}" title="Tirs au but équipe B" aria-label="Tirs au but équipe B" onfocus="this.select()" oninput="scheduleAutoSaveShootout('${type}',${matchId})">
+        <input type="number" min="0" max="20" value="${DIRTY[`so_b_${matchId}`]??so.gb??''}" style="width:50px" id="so_b_${matchId}" title="Tirs au but équipe B" aria-label="Tirs au but équipe B" onfocus="this.select()" oninput="scheduleAutoSaveShootout('${type}',${matchId})">
         <span id="so_status_${matchId}" style="font-size:10px;color:var(--muted)"></span>
       </div>`:(so.ga!=null?`<strong>${so.ga} – ${so.gb}</strong> T.A.B.`:'En attente de saisie')}
     </div>`;
@@ -4730,9 +4812,9 @@ function matchCardHTML(type, matchId, aId, bId, r, subtitle, court, time, needsS
     <div style="display:flex;align-items:center;gap:10px">
       <div style="flex:1;font-weight:700">${aName}</div>
       ${canEdit ? `
-        <input type="number" min="0" max="50" value="${r.ga}" style="width:50px;text-align:center" id="sc_a_${type}_${matchId}" title="Score équipe A" aria-label="Score équipe A" onfocus="this.select()" oninput="scheduleAutoSaveScore('${type}',${matchId})">
+        <input type="number" min="0" max="50" value="${DIRTY[`sc_a_${type}_${matchId}`]??r.ga}" style="width:50px;text-align:center" id="sc_a_${type}_${matchId}" title="Score équipe A" aria-label="Score équipe A" onfocus="this.select()" oninput="scheduleAutoSaveScore('${type}',${matchId})">
         <span>–</span>
-        <input type="number" min="0" max="50" value="${r.gb}" style="width:50px;text-align:center" id="sc_b_${type}_${matchId}" title="Score équipe B" aria-label="Score équipe B" onfocus="this.select()" oninput="scheduleAutoSaveScore('${type}',${matchId})">
+        <input type="number" min="0" max="50" value="${DIRTY[`sc_b_${type}_${matchId}`]??r.gb}" style="width:50px;text-align:center" id="sc_b_${type}_${matchId}" title="Score équipe B" aria-label="Score équipe B" onfocus="this.select()" oninput="scheduleAutoSaveScore('${type}',${matchId})">
       ` : `<div style="font-family:'Oswald',sans-serif;font-size:18px">${done?`${r.ga} – ${r.gb}`:'–'}</div>`}
       <div style="flex:1;text-align:right;font-weight:700">${bName}</div>
     </div>
@@ -4748,11 +4830,12 @@ window.scheduleAutoSaveScore = function(type, matchId){
   clearTimeout(_scoreDebounce[key]);
   const statusEl = document.getElementById(`sc_status_${type}_${matchId}`);
   if(statusEl) statusEl.textContent='…';
+  [`sc_a_${type}_${matchId}`,`sc_b_${type}_${matchId}`].forEach(id=>{ const e=document.getElementById(id); if(e) DIRTY[id]=e.value; });
   _scoreDebounce[key] = setTimeout(async ()=>{
-    const aEl=document.getElementById(`sc_a_${type}_${matchId}`), bEl=document.getElementById(`sc_b_${type}_${matchId}`);
-    if(!aEl||!bEl) return;
-    const ga=aEl.value, gb=bEl.value;
+    const ida=`sc_a_${type}_${matchId}`, idb=`sc_b_${type}_${matchId}`;
+    const ga=DIRTY[ida]??'', gb=DIRTY[idb]??'';
     if(ga===''||gb===''){ if(statusEl) statusEl.textContent=''; return; }
+    delete DIRTY[ida]; delete DIRTY[idb];
     if(type==='pool') await setPoolResult(matchId, +ga, +gb);
     else await setBracketResult(matchId, +ga, +gb, null);
     if(statusEl) statusEl.textContent='✓ Enregistré';
@@ -4765,12 +4848,13 @@ window.scheduleAutoSaveShootout = function(type, matchId){
   clearTimeout(_scoreDebounce[key]);
   const statusEl = document.getElementById(`so_status_${matchId}`);
   if(statusEl) statusEl.textContent='…';
+  [`so_a_${matchId}`,`so_b_${matchId}`].forEach(id=>{ const e=document.getElementById(id); if(e) DIRTY[id]=e.value; });
   _scoreDebounce[key] = setTimeout(async ()=>{
-    const aEl=document.getElementById(`so_a_${matchId}`), bEl=document.getElementById(`so_b_${matchId}`);
-    if(!aEl||!bEl) return;
-    const ga=aEl.value, gb=bEl.value;
+    const ida=`so_a_${matchId}`, idb=`so_b_${matchId}`;
+    const ga=DIRTY[ida]??'', gb=DIRTY[idb]??'';
     if(ga===''||gb===''){ if(statusEl) statusEl.textContent=''; return; }
     if(+ga===+gb){ if(statusEl){ statusEl.textContent='⚠ Il faut un vainqueur (scores différents)'; statusEl.style.color='var(--red)'; } return; }
+    delete DIRTY[ida]; delete DIRTY[idb];
     if(type==='pool') await setPoolShootout(matchId, { ga:+ga, gb:+gb });
     else {
       const r = getBracketResult(matchId);
@@ -5327,6 +5411,208 @@ window.toggleSound = function(){ _soundEnabled=!_soundEnabled; const btn=documen
 document.addEventListener('DOMContentLoaded', ()=>{
   if(typeof onCfgChange==='function') onCfgChange();
 });
+
+// ══════════════════════════════════════════════════════════
+// INFOS PRATIQUES (accès depuis la page de connexion, l'en-tête et la barre spectateur)
+// Fiche publique 'hub/info' (itinéraire, plan du complexe, parking…) ; modifiable par admin / rôle 'users'.
+// ══════════════════════════════════════════════════════════
+function makeInfo(env){
+  var AC=env.accent||'#166534', DOC=['hub','info'], MAXCHARS=930000, MAXIMG=3, MAXLINKS=5, PER_IMG=280000;
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function okUrl(u){ return /^https?:\/\/\S+$/i.test(String(u||'').trim()); }
+  function linkify(t){ return esc(t).replace(/(https?:\/\/[^\s<]+)/g,function(m){ return '<a href="'+m+'" target="_blank" rel="noopener noreferrer">'+m+'</a>'; }).replace(/\n/g,'<br>'); }
+  function css(){
+    if(document.getElementById('inf-style')) return;
+    var s=document.createElement('style'); s.id='inf-style';
+    s.textContent=
+'.inf-ov{position:fixed;inset:0;z-index:2000;background:rgba(0,0,0,.75);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:14px;-webkit-overflow-scrolling:touch}'+
+'.inf-card{background:#fff;color:#1b1b1b;border-radius:16px;width:100%;max-width:640px;padding:18px 16px 20px;box-shadow:0 20px 60px rgba(0,0,0,.5);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:15px;line-height:1.5;text-align:left}'+
+'.inf-card h2{margin:0 36px 6px 0;font-size:21px;color:'+AC+'}'+
+'.inf-card h3{margin:18px 0 6px;font-size:16px}'+
+'.inf-card p{margin:0 0 10px}'+
+'.inf-x{float:right;border:0;background:#eee;border-radius:50%;width:34px;height:34px;font-size:20px;cursor:pointer;color:#333}'+
+'.inf-muted{color:#666}'+
+'.inf-addr{font-weight:600}'+
+'.inf-btns{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 12px}'+
+'.inf-btn{display:inline-block;padding:11px 14px;border:0;border-radius:11px;background:'+AC+';color:#fff!important;font-weight:700;font-size:14px;text-decoration:none;cursor:pointer;font-family:inherit}'+
+'.inf-btn.inf-sec{background:#e8ebef;color:#222!important}'+
+'.inf-btn:disabled{opacity:.5}'+
+'.inf-text{background:#f6f7f9;border-radius:12px;padding:12px 13px;word-break:break-word}'+
+'.inf-text a,.inf-links a{color:#1a5fb4}'+
+'.inf-plans{display:grid;gap:12px}'+
+'.inf-plans figure{margin:0}'+
+'.inf-plans img{width:100%;height:auto;border:1px solid #d9dde3;border-radius:10px;cursor:zoom-in;display:block}'+
+'.inf-plans figcaption{font-size:13px;color:#555;margin-top:4px}'+
+'.inf-links{padding-left:20px;margin:0}'+
+'.inf-card label{display:block;margin:12px 0 4px;font-size:12px;font-weight:700;color:#444}'+
+'.inf-card input[type=text],.inf-card input[type=url],.inf-card textarea{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #c9ccd1;border-radius:8px;font-size:16px;font-family:inherit}'+
+'.inf-card textarea{resize:vertical}'+
+'.inf-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}'+
+'.inf-msg{margin:10px 0 0;font-size:13px;font-weight:600}.inf-msg.err{color:#c0281a}.inf-msg.ok{color:#1a7a3a}'+
+'.inf-edimg{display:flex;gap:8px;align-items:center;margin:8px 0}.inf-edimg img{width:64px;height:48px;object-fit:cover;border-radius:6px;border:1px solid #ccc}.inf-edimg input{flex:1}'+
+'.inf-edlink{display:flex;gap:6px;margin:6px 0}.inf-edlink input{flex:1}'+
+'.inf-del{border:0;background:#f3d6d3;color:#8a1c12;border-radius:8px;padding:8px 10px;cursor:pointer;font-weight:700}'+
+'.inf-lb{position:fixed;inset:0;z-index:2100;background:rgba(0,0,0,.92);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:10px}'+
+'.inf-lb img{max-width:100%;max-height:82vh;object-fit:contain;border-radius:6px;background:#fff}'+
+'.inf-lb .inf-btns{margin-top:12px}';
+    document.head.appendChild(s);
+  }
+  function overlay(html,onClose){
+    css();
+    var o=document.createElement('div'); o.className='inf-ov'; o.setAttribute('role','dialog'); o.setAttribute('aria-modal','true');
+    o.innerHTML='<div class="inf-card">'+html+'</div>';
+    o._close=function(){ if(o.parentNode) o.parentNode.removeChild(o); if(onClose) try{ onClose(); }catch(e){} };
+    o.addEventListener('click',function(e){ if(e.target===o) o._close(); });
+    document.body.appendChild(o); return o;
+  }
+  if(!window.__infEsc){ window.__infEsc=true; document.addEventListener('keydown',function(e){ if(e.key==='Escape'){ var all=document.querySelectorAll('.inf-lb,.inf-ov'); if(all.length) all[all.length-1].remove(); } }); }
+  async function load(){ var f=await env.getFs(); var s=await f.fs.getDoc(f.fs.doc(f.db,DOC[0],DOC[1])); return s.exists()?s.data():null; }
+  function isEmpty(d){ return !d || !(d.venue||d.address||d.text||d.routeUrl||(d.plans&&d.plans.length)||(d.links&&d.links.length)); }
+  function navButtons(d){
+    var q=encodeURIComponent(String(d.address||'').replace(/\n/g,', ')), out='<div class="inf-btns">';
+    var main=okUrl(d.routeUrl)?d.routeUrl:(d.address?'https://www.google.com/maps/dir/?api=1&destination='+q:'');
+    if(main) out+='<a class="inf-btn" href="'+esc(main)+'" target="_blank" rel="noopener noreferrer">🧭 Itinéraire</a>';
+    if(d.address){
+      out+='<a class="inf-btn inf-sec" href="https://waze.com/ul?q='+q+'&navigate=yes" target="_blank" rel="noopener noreferrer">Waze</a>';
+      out+='<a class="inf-btn inf-sec" href="https://maps.apple.com/?daddr='+q+'" target="_blank" rel="noopener noreferrer">Plans</a>';
+    }
+    return out+'</div>';
+  }
+  function viewHtml(d,err,edit){
+    var h='<button class="inf-x" aria-label="Fermer">×</button><h2>ℹ️ '+esc((d&&d.title)||'Infos pratiques')+'</h2>';
+    if(err){
+      h+='<p class="inf-msg err">Informations indisponibles pour le moment.</p>';
+      if(edit) h+='<p class="inf-muted">'+esc(err.code==='permission-denied'?'Règle Firestore « hub/info » manquante (voir la notice).':(err.message||String(err)))+'</p>';
+    } else if(isEmpty(d)){
+      h+='<p class="inf-muted">Aucune information pour le moment.</p>';
+    } else {
+      if(d.venue) h+='<h3>'+esc(d.venue)+'</h3>';
+      if(d.address) h+='<p class="inf-addr">📍 '+esc(d.address).replace(/\n/g,'<br>')+'</p>';
+      if(d.address||okUrl(d.routeUrl)) h+=navButtons(d);
+      if(d.text) h+='<div class="inf-text">'+linkify(d.text)+'</div>';
+      if(d.plans&&d.plans.length){
+        h+='<h3>🗺️ Plans</h3><div class="inf-plans">'+d.plans.filter(function(p){ return /^data:image\/(jpeg|png|webp);base64,/.test(p.img||''); }).map(function(p,i){ return '<figure><img data-i="'+i+'" src="'+p.img+'" alt="'+esc(p.caption||'Plan')+'">'+(p.caption?'<figcaption>'+esc(p.caption)+'</figcaption>':'')+'</figure>'; }).join('')+'</div>';
+      }
+      var ls=(d.links||[]).filter(function(l){ return okUrl(l.url); });
+      if(ls.length) h+='<h3>🔗 Liens utiles</h3><ul class="inf-links">'+ls.map(function(l){ return '<li><a href="'+esc(l.url)+'" target="_blank" rel="noopener noreferrer">'+esc(l.label||l.url)+'</a></li>'; }).join('')+'</ul>';
+    }
+    if(edit) h+='<div class="inf-row"><button class="inf-btn inf-sec" id="inf-edit">✏️ '+(isEmpty(d)?'Ajouter des informations':'Modifier')+'</button></div>';
+    return h;
+  }
+  function openBlob(dataUrl){
+    try{
+      fetch(dataUrl).then(function(r){ return r.blob(); }).then(function(b){ window.open(URL.createObjectURL(b),'_blank'); });
+    }catch(e){}
+  }
+  function lightbox(src,caption){
+    css(); var lb=document.createElement('div'); lb.className='inf-lb';
+    lb.innerHTML='<img alt="'+esc(caption||'Plan')+'" src="'+src+'"><div class="inf-btns"><button class="inf-btn" id="inf-big">🔍 Ouvrir en grand (zoom)</button><button class="inf-btn inf-sec" id="inf-lbx">Fermer</button></div>';
+    lb.addEventListener('click',function(e){ if(e.target===lb) lb.remove(); });
+    document.body.appendChild(lb);
+    lb.querySelector('#inf-lbx').onclick=function(){ lb.remove(); };
+    lb.querySelector('#inf-big').onclick=function(){ openBlob(src); };
+  }
+  function bindView(o,d,err,edit){
+    o.querySelector('.inf-x').onclick=function(){ o._close(); };
+    [].forEach.call(o.querySelectorAll('.inf-plans img'),function(im){ im.onclick=function(){ lightbox(im.getAttribute('src'),im.getAttribute('alt')); }; });
+    var b=o.querySelector('#inf-edit'); if(b) b.onclick=function(){ openEditor(o,d); };
+  }
+  function renderView(o,d,err,edit){ o.querySelector('.inf-card').innerHTML=viewHtml(d,err,edit); bindView(o,d,err,edit); }
+  function compress(file){
+    return new Promise(function(res,rej){
+      var r=new FileReader();
+      r.onerror=function(){ rej(new Error('Lecture du fichier impossible')); };
+      r.onload=function(){
+        var img=new Image();
+        img.onerror=function(){ rej(new Error('Image illisible (formats acceptés : JPG, PNG, WebP)')); };
+        img.onload=function(){
+          var steps=[[1500,.78],[1300,.7],[1100,.62],[950,.55],[800,.5]], out='';
+          for(var i=0;i<steps.length;i++){
+            var k=Math.min(1,steps[i][0]/Math.max(img.width,img.height)), c=document.createElement('canvas');
+            c.width=Math.max(1,Math.round(img.width*k)); c.height=Math.max(1,Math.round(img.height*k));
+            var x=c.getContext('2d'); x.fillStyle='#fff'; x.fillRect(0,0,c.width,c.height); x.drawImage(img,0,0,c.width,c.height);
+            out=c.toDataURL('image/jpeg',steps[i][1]); if(out.length<=PER_IMG) break;
+          }
+          if(out.length>PER_IMG*1.15) rej(new Error('Image trop lourde même après compression : utilisez une image plus petite.')); else res(out);
+        };
+        img.src=r.result;
+      };
+      r.readAsDataURL(file);
+    });
+  }
+  function openEditor(o,d){
+    d=d||{}; var plans=(d.plans||[]).slice(), links=(d.links||[]).slice();
+    function html(){
+      return '<button class="inf-x" aria-label="Fermer">×</button><h2>✏️ Modifier les infos pratiques</h2>'+
+      '<label for="inf-t">Titre</label><input id="inf-t" type="text" value="'+esc(d.title||'Infos pratiques')+'">'+
+      '<label for="inf-v">Nom du complexe sportif</label><input id="inf-v" type="text" value="'+esc(d.venue||'')+'">'+
+      '<label for="inf-a">Adresse (sert à calculer l\u2019itinéraire)</label><textarea id="inf-a" rows="2">'+esc(d.address||'')+'</textarea>'+
+      '<label for="inf-r">Lien d\u2019itinéraire personnalisé (facultatif, remplace Google Maps)</label><input id="inf-r" type="url" placeholder="https://…" value="'+esc(d.routeUrl||'')+'">'+
+      '<label for="inf-x">Informations (accès, parking, restauration, vestiaires, contacts…)</label><textarea id="inf-x" rows="8">'+esc(d.text||'')+'</textarea>'+
+      '<label>Plans / images (max '+MAXIMG+')</label><div id="inf-imgs"></div>'+
+      '<div class="inf-row"><input id="inf-f" type="file" accept="image/*" multiple style="display:none"><button class="inf-btn inf-sec" id="inf-add" type="button">📷 Ajouter une image</button></div>'+
+      '<label>Liens utiles (max '+MAXLINKS+')</label><div id="inf-lks"></div>'+
+      '<div class="inf-row"><button class="inf-btn inf-sec" id="inf-addl" type="button">+ Ajouter un lien</button></div>'+
+      '<div class="inf-msg" id="inf-m" role="status"></div>'+
+      '<div class="inf-row"><button class="inf-btn" id="inf-save">Enregistrer</button><button class="inf-btn inf-sec" id="inf-cancel">Annuler</button></div>';
+    }
+    var card=o.querySelector('.inf-card'); card.innerHTML=html();
+    var msg=function(t,c){ var m=card.querySelector('#inf-m'); m.textContent=t; m.className='inf-msg '+(c||''); };
+    function drawImgs(){
+      var w=card.querySelector('#inf-imgs');
+      w.innerHTML=plans.map(function(p,i){ return '<div class="inf-edimg"><img src="'+p.img+'" alt=""><input type="text" data-cap="'+i+'" placeholder="Légende (ex : Plan du complexe)" value="'+esc(p.caption||'')+'"><button class="inf-del" data-del="'+i+'" type="button" aria-label="Supprimer">✕</button></div>'; }).join('')||'<p class="inf-muted">Aucune image.</p>';
+      [].forEach.call(w.querySelectorAll('[data-cap]'),function(inp){ inp.oninput=function(){ plans[+inp.getAttribute('data-cap')].caption=inp.value; }; });
+      [].forEach.call(w.querySelectorAll('[data-del]'),function(b){ b.onclick=function(){ plans.splice(+b.getAttribute('data-del'),1); drawImgs(); }; });
+      card.querySelector('#inf-add').style.display=plans.length>=MAXIMG?'none':'';
+    }
+    function drawLinks(){
+      var w=card.querySelector('#inf-lks');
+      w.innerHTML=links.map(function(l,i){ return '<div class="inf-edlink"><input type="text" data-ll="'+i+'" placeholder="Texte du lien" value="'+esc(l.label||'')+'"><input type="url" data-lu="'+i+'" placeholder="https://…" value="'+esc(l.url||'')+'"><button class="inf-del" data-dl="'+i+'" type="button" aria-label="Supprimer">✕</button></div>'; }).join('');
+      [].forEach.call(w.querySelectorAll('[data-ll]'),function(inp){ inp.oninput=function(){ links[+inp.getAttribute('data-ll')].label=inp.value; }; });
+      [].forEach.call(w.querySelectorAll('[data-lu]'),function(inp){ inp.oninput=function(){ links[+inp.getAttribute('data-lu')].url=inp.value; }; });
+      [].forEach.call(w.querySelectorAll('[data-dl]'),function(b){ b.onclick=function(){ links.splice(+b.getAttribute('data-dl'),1); drawLinks(); }; });
+      card.querySelector('#inf-addl').style.display=links.length>=MAXLINKS?'none':'';
+    }
+    drawImgs(); drawLinks();
+    card.querySelector('.inf-x').onclick=function(){ o._close(); };
+    card.querySelector('#inf-cancel').onclick=function(){ renderView(o,d,null,true); };
+    card.querySelector('#inf-add').onclick=function(){ card.querySelector('#inf-f').click(); };
+    card.querySelector('#inf-addl').onclick=function(){ links.push({label:'',url:''}); drawLinks(); };
+    card.querySelector('#inf-f').onchange=async function(){
+      var files=[].slice.call(this.files||[]); this.value='';
+      for(var i=0;i<files.length && plans.length<MAXIMG;i++){
+        try{ msg('Compression de l\u2019image…',''); plans.push({caption:'',img:await compress(files[i])}); drawImgs(); msg('',''); }
+        catch(e){ msg(e.message||'Image refusée','err'); }
+      }
+    };
+    card.querySelector('#inf-save').onclick=async function(){
+      var g=function(id){ return (card.querySelector('#'+id).value||'').trim(); };
+      var route=g('inf-r');
+      if(route && !okUrl(route)){ msg('Le lien d\u2019itinéraire doit commencer par http:// ou https://','err'); return; }
+      var ls=links.map(function(l){ return {label:String(l.label||'').trim(),url:String(l.url||'').trim()}; }).filter(function(l){ return l.label||l.url; });
+      for(var i=0;i<ls.length;i++){ if(!okUrl(ls[i].url)){ msg('Chaque lien doit commencer par http:// ou https://','err'); return; } }
+      var data={title:g('inf-t')||'Infos pratiques',venue:g('inf-v'),address:g('inf-a'),routeUrl:route,text:(card.querySelector('#inf-x').value||'').trim(),
+        plans:plans.map(function(p){ return {caption:String(p.caption||'').trim(),img:p.img}; }),links:ls,updatedAt:Date.now()};
+      if(JSON.stringify(data).length>MAXCHARS){ msg('Trop volumineux : retirez une image ou utilisez des images plus petites.','err'); return; }
+      var btn=this; btn.disabled=true; msg('Enregistrement…','');
+      try{
+        var f=await env.getFs(); await f.fs.setDoc(f.fs.doc(f.db,DOC[0],DOC[1]),data);
+        renderView(o,data,null,true);
+      }catch(e){ btn.disabled=false; msg(e&&e.code==='permission-denied'?'Écriture refusée : règle Firestore « hub/info » à ajouter (voir la notice).':('Erreur : '+(e&&e.message||e)),'err'); }
+    };
+  }
+  async function open(){
+    var o=overlay('<button class="inf-x" aria-label="Fermer">×</button><p class="inf-muted">Chargement…</p>');
+    o.querySelector('.inf-x').onclick=function(){ o._close(); };
+    var d=null, err=null, edit=false;
+    try{ d=await load(); }catch(e){ err=e; }
+    try{ edit=!!(await env.canEdit()); }catch(e){}
+    renderView(o,d,err,edit);
+  }
+  return { open:open };
+}
+
+window.openInfo = makeInfo({ getFs: async()=>({ db:db, fs:{ doc:doc, getDoc:getDoc, setDoc:setDoc } }), canEdit: async()=>{ try{ return !!isAdmin(); }catch(e){ return false; } }, accent:'#166534' }).open;
 </script>
 
 <style>
@@ -5735,6 +6021,7 @@ input[type=date]{ width:100%;padding:9px 12px;background:var(--s2);border:1.5px 
           📺 ÉCRAN
         </button>
       </div>
+      <button onclick="openInfo()" style="width:100%;margin-top:8px;padding:13px 8px;background:rgba(255,255,255,.08);border:1.5px solid rgba(255,255,255,.2);color:#c0f8d0;border-radius:10px;font-family:'Oswald',sans-serif;font-size:15px;letter-spacing:.6px;cursor:pointer">ℹ️ INFOS PRATIQUES</button>
     </div>
 
     <!-- ══ ZONE INSCRIPTION ÉQUIPE ══ -->
@@ -5843,6 +6130,7 @@ input[type=date]{ width:100%;padding:9px 12px;background:var(--s2);border:1.5px 
   <div class="hdr-user" id="hdrUserName"></div>
   <div class="hdr-r" id="hdrDesktopBtns">
     <button class="hdr-btn" id="ruleBtn" onclick="toggleRules()">📋 Règlement</button>
+    <button class="hdr-btn" id="infoBtn" onclick="openInfo()">ℹ️ Infos</button>
     <button class="hdr-btn" id="liveBtn" data-role="scorer" onclick="goToLive()" style="display:none">📺 Live</button>
     <button class="hdr-btn" id="tvBtn" data-role="scorer" onclick="goTo('TV')" style="display:none">📺 Écran</button>
     <button class="hdr-btn" id="adminBtn" data-role="admin" onclick="toggleAdminPanel()" style="display:none">👑 Admin<span class="adm-badge"></span></button>
@@ -5857,6 +6145,7 @@ input[type=date]{ width:100%;padding:9px 12px;background:var(--s2);border:1.5px 
 <div class="hdr-drawer-overlay" id="menuOverlay" onclick="closeMobileMenu()"></div>
 <nav class="hdr-drawer" id="mobileDrawer">
   <button class="hdr-drawer-btn" id="drawerRuleBtn" onclick="toggleRules();closeMobileMenu()">📋 Règlement</button>
+    <button class="hdr-drawer-btn" id="drawerInfoBtn" onclick="openInfo();closeMobileMenu()">ℹ️ Infos pratiques</button>
   <button class="hdr-drawer-btn" id="drawerLiveBtn" data-role="scorer" onclick="goToLive()" style="display:none">📺 Live</button>
   <button class="hdr-drawer-btn" id="drawerTvBtn" data-role="scorer" onclick="goTo('TV');closeMobileMenu()" style="display:none">📺 Écran</button>
   <button class="hdr-drawer-btn" id="drawerAdminBtn" data-role="admin" onclick="toggleAdminPanel();closeMobileMenu()" style="display:none">👑 Admin<span class="adm-badge"></span></button>
@@ -5987,6 +6276,7 @@ input[type=date]{ width:100%;padding:9px 12px;background:var(--s2);border:1.5px 
   <button class="spec-nav-btn" onclick="spectatorGoLive('T')">👥 Équipes</button>
   <button class="spec-nav-btn" data-target="TV" onclick="spectatorGoLive('TV')">📺 Écran</button>
   <button class="spec-nav-btn" onclick="toggleRules()">📋 Règlement</button>
+    <button class="spec-nav-btn" onclick="openInfo()">ℹ️ Infos</button>
   <button class="spec-nav-btn" onclick="logout()" style="margin-left:auto;color:var(--red)">🔑 Connexion Staff</button>
 </nav>
 
